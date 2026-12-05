@@ -1,0 +1,144 @@
+name: Build SVT-AV1-HDR + Tritium
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Sestavit i když se upstream nezměnil"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 3 * * 1"   # každé pondělí 03:17 UTC
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      hdr_sha: ${{ steps.v.outputs.hdr_sha }}
+      tri_sha: ${{ steps.v.outputs.tri_sha }}
+      skip: ${{ steps.v.outputs.skip }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          hdr=$(git ls-remote https://github.com/juliobbv-p/svt-av1-hdr HEAD | cut -f1)
+          tri=$(git ls-remote https://github.com/Uranite/svt-av1-tritium HEAD | cut -f1)
+          tag="hdr-${hdr:0:7}_tritium-${tri:0:7}"
+          echo "hdr_sha=$hdr" >> $GITHUB_OUTPUT
+          echo "tri_sha=$tri" >> $GITHUB_OUTPUT
+          echo "tag=$tag" >> $GITHUB_OUTPUT
+          skip=false
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+             && [ "${{ inputs.force }}" != "true" ]; then
+            skip=true
+            echo "Release $tag už existuje, upstream se nezměnil."
+          fi
+          echo "skip=$skip" >> $GITHUB_OUTPUT
+
+  build:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: hdr
+            repo: https://github.com/juliobbv-p/svt-av1-hdr
+            sha_key: hdr_sha
+          - name: tritium
+            repo: https://github.com/Uranite/svt-av1-tritium
+            sha_key: tri_sha
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: git make pkgconf diffutils zip
+          pacboy: >-
+            toolchain:p cmake:p ninja:p nasm:p opus:p vmaf:p
+
+      - name: Stáhnout zdrojáky
+        run: |
+          git clone ${{ matrix.repo }} svt
+          git -C svt checkout ${{ needs.check.outputs[matrix.sha_key] }}
+          git clone --depth 1 https://git.ffmpeg.org/ffmpeg.git ffmpeg
+
+      - name: Sestavit SVT-AV1 (${{ matrix.name }})
+        run: |
+          PREFIX="$PWD/prefix"
+          cmake -S svt -B svt/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_DEC=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX"
+          cmake --build svt/build
+          cmake --install svt/build
+
+      - name: Sestavit ffmpeg s libsvtav1
+        run: |
+          PREFIX="$PWD/prefix"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH"
+          cd ffmpeg
+          ./configure --prefix="$PREFIX" \
+            --pkg-config-flags=--static \
+            --disable-debug --disable-doc --disable-ffplay \
+            --enable-gpl --enable-version3 \
+            --enable-libsvtav1 --enable-libopus --enable-libvmaf \
+            --extra-ldflags="-static-libgcc"
+          make -j$(nproc)
+          make install
+
+      - name: Zabalit
+        run: |
+          OUT="$PWD/out/svt-av1-${{ matrix.name }}"
+          mkdir -p "$OUT"
+          cp prefix/bin/ffmpeg.exe  "$OUT/ffmpeg-${{ matrix.name }}.exe"
+          cp prefix/bin/ffprobe.exe "$OUT/ffprobe.exe"
+          cp prefix/bin/SvtAv1EncApp.exe "$OUT/SvtAv1EncApp-${{ matrix.name }}.exe" 2>/dev/null || \
+            cp svt/Bin/Release/SvtAv1EncApp.exe "$OUT/SvtAv1EncApp-${{ matrix.name }}.exe" || true
+          # knihovny z MSYS2, které exe potřebují (opus, vmaf, ...)
+          for f in "$OUT"/*.exe; do
+            ldd "$f" | grep -i '/ucrt64/' | awk '{print $3}'
+          done | sort -u | xargs -r -I{} cp {} "$OUT/"
+          {
+            echo "${{ matrix.name }}: ${{ matrix.repo }} @ ${{ needs.check.outputs[matrix.sha_key] }}"
+            echo "ffmpeg: $(git -C ffmpeg rev-parse HEAD)"
+            "$OUT/ffmpeg-${{ matrix.name }}.exe" -hide_banner -h encoder=libsvtav1 | head -n 3
+          } > "$OUT/versions.txt"
+          cat "$OUT/versions.txt"
+          cd out && zip -r "svt-av1-${{ matrix.name }}-win64.zip" "svt-av1-${{ matrix.name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: svt-av1-${{ matrix.name }}
+          path: out/*.zip
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ needs.check.outputs.tag }}"
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" dist/*.zip --repo "$GITHUB_REPOSITORY" \
+            --title "SVT-AV1-HDR + Tritium ($(date -u +%Y-%m-%d))" \
+            --notes "SVT-AV1-HDR: juliobbv-p/svt-av1-hdr@${{ needs.check.outputs.hdr_sha }}
+          SVT-AV1-Tritium: Uranite/svt-av1-tritium@${{ needs.check.outputs.tri_sha }}
+
+          Každý zip obsahuje ffmpeg-<varianta>.exe (libsvtav1 + libopus + libvmaf), ffprobe.exe, SvtAv1EncApp a potřebné DLL."
