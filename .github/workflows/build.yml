@@ -64,7 +64,7 @@ jobs:
           update: true
           install: git make pkgconf diffutils zip
           pacboy: >-
-            toolchain:p cmake:p ninja:p nasm:p opus:p vmaf:p
+            toolchain:p cmake:p ninja:p nasm:p opus:p vmaf:p zlib:p
 
       - name: Stáhnout zdrojáky
         run: |
@@ -89,12 +89,14 @@ jobs:
           PREFIX="$PWD/prefix"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH"
           cd ffmpeg
+          # bez automatického přibírání knihoven (curl, ssl, ...) a staticky -> exe bez DLL
           ./configure --prefix="$PREFIX" \
             --pkg-config-flags=--static \
+            --disable-autodetect --enable-w32threads \
             --disable-debug --disable-doc --disable-ffplay \
             --enable-gpl --enable-version3 \
-            --enable-libsvtav1 --enable-libopus --enable-libvmaf \
-            --extra-ldflags="-static-libgcc"
+            --enable-zlib --enable-libsvtav1 --enable-libopus --enable-libvmaf \
+            --extra-cflags="-static" --extra-ldflags="-static" --extra-libs="-lstdc++"
           make -j$(nproc)
           make install
 
@@ -111,6 +113,7 @@ jobs:
           for f in "$OUT"/*.exe; do
             { ldd "$f" || true; } | { grep -i '/ucrt64/' || true; } | awk '{print $3}'
           done | sort -u | xargs -r -I{} cp {} "$OUT/"
+          echo "Závislosti na DLL z MSYS2 (má být prázdné):"; ls "$OUT"/*.dll 2>/dev/null || echo "žádné"
           {
             echo "${{ matrix.name }}: ${{ matrix.repo }} @ ${{ needs.check.outputs[matrix.sha_key] }}"
             echo "ffmpeg: $(git -C ffmpeg rev-parse HEAD)"
